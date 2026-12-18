@@ -507,8 +507,21 @@ def zsd0010_process_plm_items_v2(page: Page, plm_code_to_filter: str, expected_p
 
             # --- VERİ ÇEKME (SUB-ROW'DAN) ---
             # Açıklama / Not (PO Numarası buradadır)
-            po_element = sub_row.locator("div.sapMListTblSubCntRow").filter(has_text="Açıklama / Not").locator(".sapMText")
-            desc_text = po_element.text_content().strip() if po_element.count() > 0 else ""
+            desc_text = ""
+            try:
+                po_element = sub_row.locator("div.sapMListTblSubCntRow").filter(has_text="Açıklama / Not").locator(".sapMText")
+                if po_element.count() > 0:
+                    desc_text = (po_element.first.text_content() or "").strip()
+                elif sub_row.count() > 0:
+                    # Etiket farklıysa alt satırın tüm metnini yedek olarak oku
+                    desc_text = (sub_row.first.inner_text() or "").strip()
+                else:
+                    # Geniş ekranda sütun ana satırda görünüyorsa Açıklama/Not hücresini dene
+                    inline_note = primary_row.locator("td[data-sap-ui-column*='Aciklama'], td[data-sap-ui-column*='Not'], td[data-sap-ui-column*='Note']")
+                    if inline_note.count() > 0:
+                        desc_text = (inline_note.first.inner_text() or "").strip()
+            except Exception as e_desc:
+                logger.debug(f"Fiori satır {i+1} Açıklama/Not okunurken uyarı: {e_desc}")
 
 
             # --- VERİ ÇEKME (PRIMARY-ROW'DAN) ---
@@ -524,11 +537,17 @@ def zsd0010_process_plm_items_v2(page: Page, plm_code_to_filter: str, expected_p
             plm_status = primary_row.locator("span[id^='__status1-'][id$='-text']").text_content().strip()
 
             # --- EŞLEŞME KONTROLÜ ---
-            po_match = str(po_no) in desc_text
-            if primary_row.count() == 1 and po_match == False:
+            po_str = str(po_no).strip()
+            po_match = po_str in desc_text
+            if row_count == 1 and not po_match:
+                logger.info(f"Fiori: Tabloda tek satır bulunduğu için PO esnekliği uygulanıyor (Açıklama: '{desc_text}').")
                 po_match = True
             
             price_match = extracted_price == expected_price
+            logger.info(
+                f"Fiori Satır {i+1}/{row_count} -> PO Eşleşti: {po_match} (Aranan: '{po_str}', Açıklama: '{desc_text}') | "
+                f"Fiyat Eşleşti: {price_match} (Satır: {extracted_price}, Beklenen: {expected_price})"
+            )
 
             if po_match and (is_child or price_match):
                 logger.info(_("LOG_ZSD0010_MATCH_FOUND", primary_id=primary_id))
@@ -629,10 +648,12 @@ def zsd0010_process_plm_items_v2(page: Page, plm_code_to_filter: str, expected_p
                 }
 
                 # ONAY VE PLM GÖNDER (Orijinal Çift Pop-up Mantığı)
-                is_approved = str(approval_status).strip().lower() in ["onaylandı", "approved", "completed"]
+                logger.info(f"Fiori Durum Kontrolü -> Onay Durumu: '{approval_status}', PLM Durumu: '{plm_status}'")
+                is_approved = str(approval_status).strip().lower() in ["onaylandı", "onaylandi", "approved", "completed"]
                 is_pending = str(plm_status).strip().lower() in ["beklemede", "pending"]
-                if not (is_approved and not is_pending):
-                    # PLM Gönder
+
+                # 1. PLM Gönder (PLM beklemedeyse veya onaylanmamışsa)
+                if is_pending or not is_approved:
                     if page.locator("#__button6").is_visible():
                         page.click("#__button6")
                         for try_idx in range(2):
@@ -640,8 +661,9 @@ def zsd0010_process_plm_items_v2(page: Page, plm_code_to_filter: str, expected_p
                             page.wait_for_selector(btn, timeout=10000)
                             page.click(btn)
                             time.sleep(2)
-                    
-                    # Müşteri Onayı
+
+                # 2. Müşteri Onayı (Sadece Onay Durumu 'Onaylandı' DEĞİLSE)
+                if not is_approved:
                     if page.locator("#__button2").is_visible():
                         page.click("#__button2")
                         for try_idx in range(2):
@@ -649,6 +671,8 @@ def zsd0010_process_plm_items_v2(page: Page, plm_code_to_filter: str, expected_p
                             page.wait_for_selector(btn, timeout=10000)
                             page.click(btn)
                             time.sleep(2)
+                else:
+                    logger.info("Fiori: Onay durumu zaten 'Onaylandı', Müşteri Onayı butonu atlanıyor.")
                
                 # --- ANA SAYFAYA DÖN (Garantili Yöntem) ---
                 logger.info(_("LOG_ZSD0010_NAV_BACK"))

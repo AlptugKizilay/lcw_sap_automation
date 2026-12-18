@@ -1508,6 +1508,7 @@ def _get_afs_column_metadata_from_prod_versions_tab(session):
                 prod_versions_data.append({
                     'full_material_code': matnr,
                     'color': color,
+                    'raw_color': full_color_text,
                     'size': size
                 })
                 
@@ -1783,6 +1784,40 @@ def _handle_afs_popupv1(session, bom_item, available_colors, available_sizes, af
         logger.exception(f"AFS pop-up'ı yönetilirken hata oluştu: {e}")
         return False
     
+def _normalize_afs_size(size_str):
+    """
+    Türkçe ve İngilizce SAP/Excel beden metinlerini ortak formata indirger.
+    Örn: '8-9 Years', '8-9 Yaş', '8Y-9Y', '8Y9Y' -> '8y-9y'
+         '12-18 Months', '12-18 Ay', '12M-18M'   -> '12m-18m'
+         'XL', 'xl'                              -> 'xl'
+    """
+    cs = str(size_str or "").lower().strip()
+    if not cs:
+        return ""
+
+    # Yaş aralığı (TR + EN): 8-9 yaş, 8-9 age, 8-9 years, 8-9 yrs, 8-9 y, 8y-9y, 8y9y
+    m_year_range = re.match(r'^(\d+)\s*(?:y|yr|yrs|year|years|age|ages|yaş|yas)?\s*[-/]?\s*(\d+)\s*(?:y|yr|yrs|year|years|age|ages|yaş|yas)$', cs)
+    if m_year_range:
+        return f"{m_year_range.group(1)}y-{m_year_range.group(2)}y"
+
+    # Ay aralığı (TR + EN): 12-18 ay, 12-18 months, 12-18 mos, 12-18 m, 12m-18m, 12m18m
+    m_month_range = re.match(r'^(\d+)\s*(?:m|mo|mos|month|months|ay)?\s*[-/]?\s*(\d+)\s*(?:m|mo|mos|month|months|ay)$', cs)
+    if m_month_range:
+        return f"{m_month_range.group(1)}m-{m_month_range.group(2)}m"
+
+    # Tekil yaş (TR + EN): 8 yaş, 8 age, 8 years, 8y
+    m_single_year = re.match(r'^(\d+)\s*(?:y|yr|yrs|year|years|age|ages|yaş|yas)$', cs)
+    if m_single_year:
+        return f"{m_single_year.group(1)}y"
+
+    # Tekil ay (TR + EN): 6 ay, 6 months, 6m
+    m_single_month = re.match(r'^(\d+)\s*(?:m|mo|mos|month|months|ay)$', cs)
+    if m_single_month:
+        return f"{m_single_month.group(1)}m"
+
+    return cs
+
+
 def _handle_afs_popup(session, variant_items, available_colors, available_sizes, afs_column_metadata_from_prod_versions):
     """
     AFS pop-up'ında (wnd[1]) verileri girer.
@@ -1824,7 +1859,15 @@ def _handle_afs_popup(session, variant_items, available_colors, available_sizes,
             if not expected_prefix or item['full_material_code'].startswith(expected_prefix)
         ]
         #logger.info(f"filtered: {filtered_metadata}")
-        parsed_columns_info = [{'col_id': "VM_00000" + i['full_material_code'], 'color': i['color'], 'size': i['size']} for i in filtered_metadata]
+        parsed_columns_info = [
+            {
+                'col_id': "VM_00000" + i['full_material_code'],
+                'color': i['color'],
+                'raw_color': i.get('raw_color', i['color']),
+                'size': i['size']
+            }
+            for i in filtered_metadata
+        ]
         #logger.info(f"parsed_columns_info: {parsed_columns_info}")
         # 2. TEMİZLEME (Filtreleme işleminden ÖNCE yapılıyor)
         logger.info("AFS: Filtreleme öncesi hücreler temizleniyor...")
@@ -1913,45 +1956,47 @@ def _handle_afs_popup(session, variant_items, available_colors, available_sizes,
 
             logger.info(f"  Seçili Renkler: {selected_colors}, Seçili Bedenler: {selected_sizes}, Miktar: {quantity_str}")
 
+            selected_colors_upper = {str(c).strip().upper() for c in selected_colors}
+            selected_sizes_norm = {_normalize_afs_size(s) for s in selected_sizes}
+            filled_count = 0
+
             for col_info in parsed_columns_info:
                 col_id = col_info['col_id']
                 col_color = col_info['color']
-                original_col_size = col_info['size'] # Regex öncesi boyutu loglamak için
+                raw_color = col_info.get('raw_color', col_color)
+                original_col_size = col_info['size']
 
-                #logger.info(f"    Sütun işleniyor: ID={col_id}, Renk='{col_color}', Orijinal Beden='{original_col_size}'")
-
-                # Beden formatı ve eşleşme kontrolü (Regex vb.)
-                col_size = original_col_size.lower().strip()
-                match_range_yas = re.match(r'(\d+)\s*-\s*(\d+)\s*yaş', col_size)
-                if match_range_yas:
-                    col_size = f"{match_range_yas.group(1)}y-{match_range_yas.group(2)}y"
-                    logger.info(f"    Beden regex ile dönüştürüldü: '{original_col_size}' -> '{col_size}'")
-                #else:
-                    logger.info(f"    Beden regex ile dönüştürülmedi: '{col_size}'")
-
+                # Dil bağımsız (TR + EN) beden normalizasyonu
+                col_size = _normalize_afs_size(original_col_size)
 
                 should_fill = False
 
-                # Bu kısımda available_colors ve available_sizes değişkenlerinin tanımlı olduğunu varsayıyoruz.
-                # Eğer tanımlı değillerse, bu loglar hata verecektir.
                 cur_is_all_colors = (sorted(selected_colors) == sorted(available_colors) or not selected_colors)
                 cur_is_all_sizes = (sorted(selected_sizes) == sorted(available_sizes) or not selected_sizes)
 
-                #logger.info(f"    Hesaplanan 'cur_is_all_colors': {cur_is_all_colors} (Selected: {selected_colors}, Available: {available_colors}) (col_color: {col_color})")
-                #logger.info(f"    Hesaplanan 'cur_is_all_sizes': {cur_is_all_sizes} (Selected: {selected_sizes}, Available: {available_sizes}) (col_size: {col_size})")
+                # Renk eşleşme kontrolü (hem çıkarılan kod hem ham SAP metni içinde kelime sınırıyla)
+                col_color_upper = str(col_color).strip().upper()
+                raw_color_upper = str(raw_color).strip().upper()
+                color_matched = (
+                    col_color_upper in selected_colors_upper
+                    or any(re.search(rf'(?:^|[^A-Z0-9]){re.escape(sc)}(?:$|[^A-Z0-9])', raw_color_upper) for sc in selected_colors_upper)
+                )
 
-                
-                # Beden eşleşme kontrolü: Önce dönüştürülmüş (col_size), eşleşmezse orijinal beden (original_col_size)
-                size_matched = (col_size in selected_sizes) or (original_col_size in selected_sizes)
+                # Beden eşleşme kontrolü (TR + EN normalize, küçük harf ve orijinal)
+                size_matched = (
+                    (col_size in selected_sizes_norm)
+                    or (col_size in selected_sizes)
+                    or (original_col_size in selected_sizes)
+                )
 
                 # Karar verme mantığı
-                if col_color in selected_colors and cur_is_all_sizes:
+                if color_matched and cur_is_all_sizes:
                     should_fill = True
                     logger.info(f"    Karar: (Renk eşleşti '{col_color}', tüm bedenler seçili)")
                 elif cur_is_all_colors and size_matched:
                     should_fill = True
-                    logger.info(f"    Karar: (Tüm renkler seçili, beden eşleşti '{col_size}')")
-                elif col_color in selected_colors and size_matched:
+                    logger.info(f"    Karar: (Tüm renkler seçili, beden eşleşti '{col_size}' / '{original_col_size}')")
+                elif color_matched and size_matched:
                     should_fill = True
                     logger.info(f"    Karar: (Renk eşleşti '{col_color}', beden eşleşti '{col_size}' / '{original_col_size}')")
                 elif cur_is_all_colors and cur_is_all_sizes:
@@ -1959,13 +2004,17 @@ def _handle_afs_popup(session, variant_items, available_colors, available_sizes,
                     logger.info(f"    Karar:  (Tüm renkler ve tüm bedenler seçili)")
 
                 if should_fill:
-                    #logger.info(f"      Hücre dolduruluyor: Satır={row_idx}, Sütun={col_id}, Miktar='{quantity_str}'")
                     afs_alv_grid.modifyCell(row_idx, col_id, quantity_str)
                     afs_alv_grid.currentCellColumn = col_id
                     afs_alv_grid.triggerModified()
-                    #logger.info(f"      Hücre '{row_idx},{col_id}' için 'triggerModified' çağrıldı.")
-                #else:
-                #    logger.info(f"      Hücre '{row_idx},{col_id}' doldurulmadı.")
+                    filled_count += 1
+
+            if filled_count == 0:
+                sample_cols = [(c['color'], c.get('raw_color', ''), c['size']) for c in parsed_columns_info[:6]]
+                logger.warning(
+                    f"  UYARI: Malzeme '{row_material_code}' için HİÇBİR AFS hücresi eşleşmedi ve doldurulmadı! "
+                    f"SAP Sütun Örnekleri (renk, ham_renk, beden): {sample_cols}"
+                )
 
         # 5. KAYDET VE ÇIK
         session.findById("wnd[1]/tbar[0]/btn[13]").press()
